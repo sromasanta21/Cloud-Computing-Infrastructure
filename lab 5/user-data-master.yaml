@@ -1,0 +1,117 @@
+#cloud-config
+hostname: k8s-master
+manage_etc_hosts: true
+
+users:
+  - name: ciuser
+    gecos: Lab User
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    groups: sudo
+    shell: /bin/bash
+    lock_passwd: false
+    passwd: "$6$rounds=4096$rounds=4096$salted$6p8Vvj5Y5b1y8QJ7Y9h8k1"
+
+package_update: true
+package_upgrade: false
+
+packages:
+  - apt-transport-https
+  - ca-certificates
+  - curl
+  - gnupg
+  - lsb-release
+  - net-tools
+  - socat
+  - conntrack
+
+write_files:
+  - path: /etc/modules-load.d/k8s.conf
+    permissions: '0644'
+    content: |
+      overlay
+      br_netfilter
+
+  - path: /etc/sysctl.d/k8s.conf
+    permissions: '0644'
+    content: |
+      net.bridge.bridge-nf-call-iptables  = 1
+      net.bridge.bridge-nf-call-ip6tables = 1
+      net.ipv4.ip_forward                 = 1
+
+  - path: /root/metallb-config.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: metallb.io/v1beta1
+      kind: IPAddressPool
+      metadata:
+        name: lab-pool
+        namespace: metallb-system
+      spec:
+        addresses:
+        - 44.44.210.200-44.44.210.250
+      ---
+      apiVersion: metallb.io/v1beta1
+      kind: L2Advertisement
+      metadata:
+        name: lab-l2
+        namespace: metallb-system
+      spec:
+        ipAddressPools:
+        - lab-pool
+
+runcmd:
+  # 1. Disable swap permanently
+  - swapoff -a
+  - sed -i '/swap/d' /etc/fstab
+
+  # 2. Kernel modules and sysctl parameters
+  - modprobe overlay
+  - modprobe br_netfilter
+  - sysctl --system
+
+  # 3. Install containerd runtime
+  - install -m 0755 -d /etc/apt/keyrings
+  - curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  - chmod a+r /etc/apt/keyrings/docker.asc
+  - echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" | tee /etc/apt/sources.list.d/docker.list
+  - apt-get update
+  - apt-get install -y containerd.io
+  - mkdir -p /etc/containerd
+  - containerd config default | tee /etc/containerd/config.toml
+  - sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+  - systemctl restart containerd
+  - systemctl enable containerd
+
+  # 4. Install Kubernetes components (v1.31)
+  - curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.31/deb/Release.key | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+  - echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.31/deb/ /" | tee /etc/apt/sources.list.d/kubernetes.list
+  - apt-get update
+  - apt-get install -y kubelet kubeadm kubectl
+  - apt-mark hold kubelet kubeadm kubectl
+  - systemctl enable --now kubelet
+
+  # 5. Initialize Control Plane with deterministic token for worker automated joins
+  - kubeadm init --apiserver-advertise-address=44.44.210.62 --pod-network-cidr=192.168.0.0/16 --token=abcdef.0123456789abcdef --token-ttl=0
+
+  # 6. Set up kubeconfig for root and ciuser
+  - mkdir -p /root/.kube
+  - cp -i /etc/kubernetes/admin.conf /root/.kube/config
+  - chown $(id -u):$(id -g) /root/.kube/config
+  - mkdir -p /home/ciuser/.kube
+  - cp -i /etc/kubernetes/admin.conf /home/ciuser/.kube/config
+  - chown -R ciuser:ciuser /home/ciuser/.kube
+
+  # 7. Deploy Calico CNI
+  - kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.28.0/manifests/calico.yaml
+
+  # 8. Deploy OpenEBS LocalPV Storage Provisioner and set as default StorageClass
+  - kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f https://openebs.github.io/charts/openebs-operator.yaml
+  - kubectl --kubeconfig=/etc/kubernetes/admin.conf wait --for=condition=established --timeout=120s crd/blockdevices.openebs.io || true
+  - sleep 10
+  - kubectl --kubeconfig=/etc/kubernetes/admin.conf patch storageclass openebs-hostpath -p '{"metadata": {"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}' || true
+
+  # 9. Deploy MetalLB and apply L2 address pool
+  - kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f https://raw.githubusercontent.com/metallb/metallb/v0.14.8/config/manifests/metallb-native.yaml
+  - kubectl --kubeconfig=/etc/kubernetes/admin.conf -n metallb-system wait --for=condition=ready pod -l app=metallb,component=controller --timeout=180s
+  - sleep 15
+  - kubectl --kubeconfig=/etc/kubernetes/admin.conf apply -f /root/metallb-config.yaml
